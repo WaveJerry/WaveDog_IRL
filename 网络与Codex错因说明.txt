@@ -1,0 +1,314 @@
+网络 / 代理 / Codex / 中转站 全挂 —— 错因、成功点与经验总结
+
+整理时间：2026-12-27 00:47（01:10 补事故反推）
+整理人：千问Go
+读者：明天的我（人）＋ 接手任务的 Codex（机器）
+用法：先看「零、错误点（最短版）」，要看证据再往下；要动手复验直接跳到第六节。
+
+
+════════════════════════════════════════
+零、错误点（最短版，一眼看完）
+════════════════════════════════════════
+错在四个地方，按发生顺序：
+
+① 源头在订阅/节点侧，不在电脑。
+   v2rayN 和手机 FlClash 同时挂 —— 同一份链接/订阅出问题，电脑端只是跟着躺。
+
+② 换 Clash Verge 之后，「系统代理」总开关没开。
+   这是"所有要靠代理的服务全挂"的唯一根因：代理软件在跑、端口也在听，
+   但系统没把流量交给它，全部直连撞墙。
+
+③ cc-switch 一直开在"路由模式"。
+   它把 Codex 指到本地 15721，转发时还要经过本地代理端口；
+   本地代理一退（v2rayN 退出），全线 10061 拒绝。
+
+④ 熔断器把一次抖动放大成"整条线路判死"。
+   连续失败 4 次就熔断 60 秒，一熔断，好线路也一起没得用。
+
+另外三个坑（不是根因，是排查时骗过人的假象）：
+   · 7890 是记错的端口，真实端口是 7897；
+   · curl 返回 000 是 Windows 证书吊销检查卡住，加 --ssl-no-revoke 才对；
+   · tehui 的 Invalid token 是站点侧单个令牌坏了，本地修不了。
+
+
+════════════════════════════════════════
+一、现在的真实链路（已经核实，不是推测）
+════════════════════════════════════════
+Codex 进程 ──直连──▶ https://api.deepseek.com/v1 ──▶ DeepSeek 服务端（200）
+
+不走的东西：
+  ✗ cc-switch 本地转发（127.0.0.1:15721）——当前没有监听，proxy_config 里 codex enabled=0
+  ✗ Clash 代理（127.0.0.1:7897）——Clash 在跑，但 Codex 这条链路不需要它
+  ✗ 系统代理——即使系统代理开着，直连 DeepSeek 也照样 200
+
+支撑事实（2026-12-27 00:50 左右实测）：
+  · C:\Users\WaveJ\.codex\config.toml：
+      model_provider = "custom"
+      model = "deepseek-v4-pro"
+      [model_providers.custom] base_url = "https://api.deepseek.com/v1"
+      wire_api = "responses"，experimental_bearer_token = "sk-589b…"，requires_openai_auth = false
+  · cc-switch live-state.json：codex.mode = "direct"
+  · cc-switch 数据库 proxy_config：codex enabled=0，listen_port=15721
+  · 系统代理 Registry：ProxyEnable=1，ProxyServer=127.0.0.1:7897
+  · Clash：clash-verge.exe（pid 25836）＋ verge-mihomo.exe（pid 77512），7897 正在 LISTENING
+
+
+════════════════════════════════════════
+二、成功点在哪（为什么直连能成）
+════════════════════════════════════════
+按依赖顺序，四点全部成立才叫"能成功"：
+
+成功点 1｜配置文件指对了地方
+  config.toml 的 base_url 是 https://api.deepseek.com/v1，model 是 deepseek-v4-pro，
+  wire_api 是 responses（DeepSeek 实际支持 /v1/responses，不是只有 chat/completions）。
+  ——配置本身就是对的，不需要改。
+
+成功点 2｜key 是有效的
+  用配置里的 key（sk-589b…）请求 /v1/models 返回 200；
+  不带 key 返回 401 —— 401 恰好证明"网络是通的，只是没带凭证"，
+  这和 000（连不上）是两码事，排查时必须分清。
+
+成功点 3｜直连这条路本身没有被墙
+  加 --noproxy "*" 绕开一切代理，直连 /v1/models → 200，耗时 0.35 s；
+  直连 /v1/responses 真实发一次请求 → 200（返回 status=incomplete 是因为
+  max_output_tokens 设成 16 被截断，属正常，不是错误）。
+  ——所以 DeepSeek 不需要代理，直连就行。
+
+成功点 4｜没让 Codex 走那条坏掉的绕路
+  出问题的不是 DeepSeek，而是 cc-switch 的"路由模式"：
+  Codex 被改指到本地 http://127.0.0.1:15721 转发，而 cc-switch 转发时上游又指向
+  本地代理端口，当时那个端口没人监听 → 连续报错 os error 10061。
+  00:29:45 cc-switch 正常退出，日志原文"客户端已指回直连，代理已停止"；
+  00:49:46 它重新启动后也是 direct 模式。现在是直连，所以不碰那条绕路。
+
+一句话：成功点不在"修好了什么"，而在"没去动那条本来就能通的直连线"，
+并且把那条会把人带沟里的绕路（15721 → 本地代理端口）摘掉了。
+
+
+════════════════════════════════════════
+三、错因详解（现象 → 证据 → 根因 → 处置）
+════════════════════════════════════════
+
+【1】系统代理开关被关 —— 其余服务全挂的根因（已修）
+  现象：OpenAI / 中转站 / 浏览器全部超时；Codex 若走代理也会挂。
+  证据：注册表 HKCU\...\Internet Settings：
+        ProxyServer 已经写着 127.0.0.1:7897，但 ProxyEnable = 0；
+        verge.yaml：enable_system_proxy: false；
+        Clash 日志每次启动都写同一句："System proxy is disabled."。
+  根因：端口配好了但总开关没开，程序全部直连外网。
+  处置：ProxyEnable 0→1（端口保持 127.0.0.1:7897），wininet 刷新（选项 39、37）；
+        verge.yaml 改 enable_system_proxy: true（防止 Clash 重启又关回去）。
+  复验：走系统代理访问 gstatic → 204；经 7897 访问 openai → 401（通）；
+        chatgpt → 200；DeepSeek /models → 200；AIHub → 200（AIHub 直连超时，必须走代理）。
+
+【2】端口搞错了 7890，实际是 7897（错误结论已作废）
+  证据：verge.yaml verge_mixed_port: 7897；config.yaml mixed-port: 7897；
+        netstat 显示 127.0.0.1:7897 LISTENING（pid 77512）。
+  结论：7890 没监听是正常的，不是代理罢工。以后只认 7897。
+
+【3】curl 返回 000 是假象（Windows 证书吊销检查）
+  现象：不加任何参数 curl 一直 000，看着像连不上。
+  证据：Windows schannel 报 CRYPT_E_REVOCATION_OFFLINE（0x80092013）。
+  处置：所有 curl 测试加 --ssl-no-revoke；加完立刻能看到真实状态码。
+  教训：000 不等于不通，可能只是检查证书吊销时离线了。
+
+【4】cc-switch 路由模式 tunnel error（是连带结果，不是独立故障）
+  证据（日志原文）：
+    [2026-12-26 23:31:24][WARN] [codex] [FWD-003] Provider 大肥鱼DeepSeek 请求失败：
+    上游连接失败：... tcp connect error: 由于目标计算机积极拒绝，无法连接。 (os error 10061)
+  根因：cc-switch 路由模式把 Codex 指到本地 15721 转发，转发时上游指向本地代理端口，
+        那时 Clash 没在跑 / 系统代理没开 → 端口没人监听 → 10061。
+  处置：不用修 cc-switch 本身；当前它 direct 模式、代理停用（enabled=0），不再走这条路。
+  提示：以后想用号池（路由模式），顺序是：先开 Clash 和系统代理 → 再开 cc-switch 路由。
+
+【5】tehui 的 Invalid token —— 站点侧问题，本地修不了
+  证据：{"error":{"code":"","message":"Invalid token (request id: 2026122616450532549648…)"}}
+        直连和走代理都返回 401；同一站点另外三条线路（codex gpt、PHILIPS、DELL_Zhou）
+        的 key 查询 /models 都是 200，只有 WJ 这条 401 → 是这一个令牌的问题。
+  线索：面板公告 2026-12-18："🔴 由于 krio 分组，频繁封号掉模型，改分组即将…"，
+        高度怀疑该令牌挂在 krio 坏分组上。
+  办法（需本人登录面板操作）：查「使用日志」看 401 记录与分组 → 新建令牌/换分组 → 或联系上家。
+  提醒：面板截图显示余额 $81.66（标"余额偏低"），近 24 小时已消耗 $78.89，注意别空跑烧额度。
+
+【6】其他线路实测（备用，全部经代理测过）
+  大肥鱼DeepSeek → api.deepseek.com        → 200（当前在用，直连即可）
+  codex gpt / PHILIPS / DELL_Zhou → tehui  → /models 200（key 有效）
+  WJ → tehui                               → 401 Invalid token（见第 5 条）
+  API易 GPT-6.3 Astra → api.apiyi.com      → 200
+  gpt → api2.tabcode.cc/openai/pro         → 502（服务端网关错误，非本机）
+  AIHub → aihub.top                        → 直连超时，经 7897 返回 200
+
+【7】先读我.md 末尾乱码（已修）
+  现象：第 100–101 行是 GBK 字节被当 UTF-8 显示成乱码。
+  处置：仅把末尾两行按 GBK 解码后重新以 UTF-8 写回，其余内容一字未动。
+  结果："## 当前固件基线 …"现在能正常读。
+
+
+════════════════════════════════════════
+四、反推：为什么"用着用着突然出问题"
+════════════════════════════════════════
+结论（先给答案）：
+  不是突然坏，是 22:23 起订阅/节点侧先断（手机 FlClash 同时断，说明是链接/订阅那头的事），
+  cc-switch 只是"转发时被掐了握手"才跟着报错；真正的"全挂"是 22:35 换成 Clash 之后，
+  新装的 Clash 系统代理默认关、老 v2rayN 还在抢系统代理，于是一直没人接管。
+
+时间线（每一条都有日志或文件时间做证）：
+
+  12-24 07:24:50  开机（LastBootUpTime）。
+  12-24 10:18:49  cc-switch 进入路由模式（直连 → 路由，选 dell_zhou-1795142017902），
+                  此后一直没退出，直到 12-26 22:31:37。
+  12-26 22:00–22:12:53  正常使用。日志一行行都是
+                  ">>> 请求目标: https://api.tehui.xyz/v1/responses (model=gpt-6.3-astra)"，
+                  没有任何 WARN —— 说明这时候链路是好的。
+  22:12:53 → 22:24:19  约 11 分半静默：既没有请求，也没有报错（人走开了 / 没在用）。
+  22:23:22  ★ 第一个断点：v2rayN 日志首次出现 net_io_eof
+                  "DownloadService,net_http_ssl_connection_failed … net_io_eof"
+                  （v2rayN 自己的联网请求就握不上手了 → 它的节点/链接断了）。
+  22:24:19  cc-switch 转发到 tehui 开始失败；
+  22:24:20  原文："[codex] [FWD-003] Provider DELL_Zhou 请求失败: 请求转发失败:
+            上游连接失败: error sending request: client error (Connect):
+            unexpected EOF during handshake"
+  22:24:22  原文："[CB-004] 熔断器 [codex:dell_zhou-1795142017902] 触发: 连续失败 4 次 → Open"
+  （22:24:20–22:25:1x 这类"握手被掐断"共 45 条，全都是同一个错）
+  22:25:16–22:30:00  换了副面孔："远程主机强迫关闭了一个现有的连接 (os error 10054)" 5 条。
+  22:30:06  v2rayN 退出（日志 AppExitAsync）。
+  22:30:00–22:31:28  再换面孔："tcp connect error: 由于目标计算机积极拒绝，无法连接
+            (os error 10061)" 28 条 —— 本地代理端口已经没人监听了。
+  22:31:37  你点"回到直连"：日志"MODE codex exit：路由 → 直连"，随后"代理服务器已完全停止"。
+  22:33:18 / 22:38:04  v2rayN 两次重启，都报
+            "Unhandled interaction exception in ChangeSystemProxyAsync" —— 它改系统代理失败。
+  22:35     Clash Verge 装好（D:\Clash Verge 目录时间 22:35）。
+  22:37:44  Clash 首次启动；日志原文："[Core] System proxy is disabled."
+            配置文件全是新的生成（dns_config.yaml 出生时间 22:37:44），
+            verge.yaml 里 enable_auto_launch: false —— 所以开机也不会自己起。
+  22:40:17、22:49:11  日志又两次写 "System proxy is disabled." —— 开关一直没开过。
+  22:48:18  v2rayN 彻底退出。
+  22:53:40  网络断开又连上（系统网络事件，跟这次故障无关，可忽略）。
+  23:22:06  Clash 新实例起来，23:22:08 起监听 7897。
+  23:23:19  cc-switch 又切进路由模式（15721）。
+  23:31:24–23:31:35  对"大肥鱼DeepSeek"大量 10061（同第 4 条的成因）。
+  23:31:34  退回直连。
+  23:58:53  切到 wj（随后测出 Invalid token）。
+  00:29:45  cc-switch 退出："客户端已指回直连，代理已停止"。
+  00:46–00:47  修复：ProxyEnable 0→1、verge.yaml enable_system_proxy: true。
+  00:49:46  cc-switch 重启，direct。此后全通。
+
+确凿事实 vs 推论，分清楚：
+  确凿（日志原文/文件时间直接写着）：
+    · 22:23:22 v2rayN 首次 net_io_eof；22:24:20 cc-switch 首次握手 EOF；22:24:22 熔断；
+    · 22:30:06 v2rayN 退出；22:30 起才出现 10061；
+    · 22:35 Clash 安装、22:37:44 首次启动且日志写 "System proxy is disabled."；
+    · 22:33、22:38 v2rayN 两次改系统代理抛异常。
+  推论（合理但没直接证据）：
+    · "订阅/节点侧在 22:23 前后坏掉" —— 依据是 v2rayN 与手机 FlClash 同时出问题
+      （你亲口说的），证据只能到"同一时刻两边都连不上"这一层；
+    · "22:35 的 Clash 安装把系统代理永久留在了关的位置" —— 注册表键的写入时间已被
+      00:46 那次修复覆盖，没法回看 22:35 是谁关的，只能从"之后日志一直 disabled"推。
+
+这一节能教给下一次的东西：
+  1) 报错的时间顺序比结论可靠：EOF → 10054 → 10061 是三段，分别对应
+     "上游被掐" → "连接被强关" → "本地端口没人听"。读顺序就能定因果。
+  2) 一个组件挂了会连锁报错，先看最早那条，不要从最后一条开始修。
+  3) 换代理软件是"换心脏"，换完第一件事是确认系统代理开关（这次没人确认，全挂两小时）。
+
+
+════════════════════════════════════════
+五、我改了什么 / 没改什么
+════════════════════════════════════════
+改了（低风险、可逆）：
+  1. 系统代理开关：ProxyEnable 0 → 1，ProxyServer 保持 127.0.0.1:7897，刷新 wininet。
+  2. verge.yaml：enable_system_proxy false → true。
+  3. 先读我.md 末尾两行乱码还原为 UTF-8 中文。
+没动：
+  · Codex 的 config.toml、任何 key/凭据 —— 原装未改，因为本来就对。
+  · cc-switch 的配置、数据库、号池 —— 未改。
+  · 系统环境变量、安全设置、hosts —— 未改。
+  · 小车：没烧录、没擦 Flash、没动 private-backups。
+
+
+════════════════════════════════════════
+六、复验命令（给 Codex / 给明天的我，直接复制）
+════════════════════════════════════════
+【6.1】看系统代理开没开
+  powershell -NoProfile -Command "Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' | Select-Object ProxyEnable,ProxyServer"
+  期望：ProxyEnable=1，ProxyServer=127.0.0.1:7897
+
+【6.2】看 Clash 端口在不在
+  netstat -ano | findstr :7897
+  期望：有 LISTENING，PID 对应 verge-mihomo.exe
+
+【6.3】直连 DeepSeek 通不通（不带 key 也应该 401，401=通）
+  curl -s --ssl-no-revoke --noproxy "*" -o NUL -w "%{http_code}\n" https://api.deepseek.com/v1/models
+  期望：401   （如果 000 → 才是真连不上）
+
+【6.4】带 key 真实请求一次（Codex 同款接口）
+  curl -s --ssl-no-revoke --noproxy "*" -o NUL -w "%{http_code}\n" ^
+    -H "Content-Type: application/json" -H "Authorization: Bearer <key>" ^
+    --data "{\"model\":\"deepseek-v4-pro\",\"input\":\"say ok\",\"max_output_tokens\":16}" ^
+    https://api.deepseek.com/v1/responses
+  期望：200
+
+【6.5】经 Clash 7 通路（其他服务用）
+  curl -s --ssl-no-revoke -x http://127.0.0.1:7897 -o NUL -w "%{http_code}\n" https://api.openai.com/v1/models
+  期望：401（401=代理通了，只是没带 key）
+
+【6.6】看 cc-switch 是不是直连模式
+  type C:\Users\WaveJ\.cc-switch\live-state.json
+  期望：codex 里 "mode": "direct"
+
+【6.7】看 Codex 的生效配置
+  type C:\Users\WaveJ\.codex\config.toml | findstr /C:"base_url" /C:"wire_api" /C:"model"
+  期望：base_url = "https://api.deepseek.com/v1"，wire_api = "responses"，model = "deepseek-v4-pro"
+
+
+════════════════════════════════════════
+七、经验总结（下次能直接用的 8 条）
+════════════════════════════════════════
+1. 先分清"链路层"和"端点层"：
+   401 / 200 说明网络通、端点活着；000 / 超时才是真连不上。
+   别因为一个 401 就喊"服务挂了"。
+2. 每次结论前问一句"我测的是哪条路"：
+   直连 / 系统代理 / 本地转发（15721）是三条不同的路，混着测必出冤案。
+3. 端口、路径这类事实只信配置文件和 netstat，不信记忆：
+   这次 7890 记错、15721 忘查，各浪费一轮。
+4. 失败日志要读原文，不要只读摘要：
+   "os error 10061（目标计算机积极拒绝）= 没人监听"，
+   "tunnel error = 在走隧道"，一看就知道是本地端口问题，不是远端挂了。
+5. 工具假象要认识：
+   curl 的 000 可能是证书吊销检查失败（加 --ssl-no-revoke）；
+   PowerShell 的 Invoke-WebRequest 会吃系统代理，curl 不会，别拿两者结果对比。
+6. 修一个开关就记下来别重复修；
+   本次只改了两处（ProxyEnable、verge.yaml 一行），其余"异常"全是别的原因造成的假象。
+7. 留一份"现在真实状态"的快照（本文第一、二节），比记"之前怎么讨论的"有用得多。
+8. 换代理软件（v2rayN → Clash）时，第一件事是确认"系统代理"开关和"开机自启"，
+   否则前一个退出时会把系统代理留在关的位置，新装的那个默认也不开。
+
+
+════════════════════════════════════════
+八、今天的时间线（对照用）
+════════════════════════════════════════
+12-26 22:12  最后一次正常请求（tehui / gpt-6.3-astra）
+12-26 22:23  v2rayN 首次 net_io_eof（源头开始断）
+12-26 22:24  cc-switch 握手 EOF，22:24:22 熔断
+12-26 22:30  v2rayN 退出；22:30 起 10061
+12-26 22:31:37  你切回直连
+12-26 22:35  Clash Verge 安装；22:37:44 启动并写 "System proxy is disabled."
+12-26 23:22  Clash 新实例启动；7897 端口就绪
+12-26 23:23  cc-switch 又进路由模式（15721），Codex 被指到本地转发
+12-26 23:30–23:31  路由模式下 FWD-003 连续失败（tunnel error / 10061）
+12-26 23:53  代理日志正常（按规则 REJECT 广告域名，属正常）
+12-27 00:29  cc-switch 退出：日志"客户端已指回直连，代理已停止"
+12-27 00:47  千问Go 完成：打开系统代理、写两份桌面 txt、修文档乱码
+12-27 00:49  cc-switch 重新启动，direct 模式（codex → 大肥鱼DeepSeek 直连）
+12-27 00:50  复验：直连 /models 200、直连 /responses 200、代理 200
+
+
+════════════════════════════════════════
+九、十分钟能跑完的"恢复步骤"（如果哪天又坏了）
+════════════════════════════════════════
+Step 1  确认 Clash 在跑：任务管理器里要有 clash-verge.exe 和 verge-mihomo.exe。
+Step 2  确认系统代理：注册表 ProxyEnable=1，或直接双击
+        D:\codexworkspace\ban\fix-clash-proxy.bat
+Step 3  确认 Codex 是直连：看 live-state.json 的 codex.mode 是 direct；
+        若不是，把 cc-switch 的代理停掉 / 退出路由模式。
+Step 4  按第六节 6.3、6.4 两条命令跑一遍：401 + 200 就说明好了。
